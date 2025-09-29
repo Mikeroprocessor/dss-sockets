@@ -15,6 +15,7 @@ class Manager:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", self.manager_port))
 
+        # State
         self.users: Dict[str, UserRec] = {}
         self.disks: Dict[str, DiskRec] = {}
         self.dsses: Dict[str, DSSRec]  = {}
@@ -86,6 +87,11 @@ class Manager:
         del self.disks[name]
         return ok(f"deregistered disk '{name}'")
 
+    # ---------- DSS handler (stub) ----------
+    def handle_configure_dss(self, msg: Dict[str, object]):
+        # For now, just prove command routing works
+        return fail("configure-dss not implemented yet")
+
     # ---------- Main loop ----------
     def serve_forever(self):
         while True:
@@ -102,6 +108,7 @@ class Manager:
             elif cmd == "deregister-user":  resp = self.handle_deregister_user(msg)
             elif cmd == "register-disk":    resp = self.handle_register_disk(msg)
             elif cmd == "deregister-disk":  resp = self.handle_deregister_disk(msg)
+            elif cmd == "configure-dss":    resp = self.handle_configure_dss(msg)
             else:                           resp = fail(f"unknown cmd '{cmd}'")
             trace("MANAGER/SEND", f"{addr} <- {resp}")
             self._reply(addr, resp)
