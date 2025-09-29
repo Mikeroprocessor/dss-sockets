@@ -12,12 +12,6 @@ DSSRec  = Dict[str, object]
 class Manager:
     """
     Manager process for the DSS.
-
-    Responsibilities (so far):
-      - track registered users and disks
-      - enforce port uniqueness per IPv4
-      - implement configure-dss (n=3), selecting Free disks and marking them InDSS
-      - support deregistration rules (can't deregister a disk if it's InDSS)
     """
 
     def __init__(self, manager_port: int):
@@ -112,7 +106,7 @@ class Manager:
         if user not in self.users:
             return False, fail("requesting user is not registered")
 
-        # The milestone explicitly wants n=3.
+        # n must be exactly 3 for the milestone
         try:
             n = int(msg.get("n", 0))
         except Exception:
@@ -120,7 +114,7 @@ class Manager:
         if n != 3:
             return False, fail("n must be exactly 3 for the milestone")
 
-        # stripe unit sanity: 128B .. 1MB and power-of-two
+        # stripe unit: power-of-two within [128, 1MB]
         try:
             su = int(msg.get("stripe_unit", 4096))
         except Exception:
@@ -152,22 +146,27 @@ class Manager:
         # Find all free disks and sort by name for deterministic behavior.
         free_disks: List[str] = sorted([name for name, rec in self.disks.items() if rec["state"] == "Free"])
 
-        if len(free_disks) >= n:
-            chosen = free_disks[:n]
-            for dn in chosen:
-                self.disks[dn]["state"] = "InDSS"
-                self.disks[dn]["dss"] = dss_name
+        # If insufficient, return a clear FAILURE with context counts.
+        if len(free_disks) < n:
+            return fail(
+                "not enough free disks",
+                {"required": n, "available": len(free_disks), "free": free_disks}
+            )
 
-            self.dsses[dss_name] = {
-                "name": dss_name,
-                "n": n,
-                "stripe_unit": stripe,
-                "disks": chosen,
-                "created_ts": now_iso()
-            }
-            return ok(f"configured dss '{dss_name}'", {"dss": self.dsses[dss_name]})
+        # Success path: claim the first n free disks and mark them InDSS.
+        chosen = free_disks[:n]
+        for dn in chosen:
+            self.disks[dn]["state"] = "InDSS"
+            self.disks[dn]["dss"] = dss_name
 
-        return fail("configure-dss: not enough free disks")
+        self.dsses[dss_name] = {
+            "name": dss_name,
+            "n": n,
+            "stripe_unit": stripe,
+            "disks": chosen,
+            "created_ts": now_iso()
+        }
+        return ok(f"configured dss '{dss_name}'", {"dss": self.dsses[dss_name]})
 
     # ---------- Main loop ----------
     def serve_forever(self):
