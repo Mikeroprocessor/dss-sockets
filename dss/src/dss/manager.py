@@ -9,9 +9,18 @@ UserRec = Dict[str, object]
 DiskRec = Dict[str, object]
 DSSRec  = Dict[str, object]
 
+# Stripe size limits for milestone validation.
+STRIPE_MIN = 128
+STRIPE_MAX = 1024 * 1024  # 1 MiB
+
 class Manager:
     """
     Manager process for the DSS.
+
+    Supports:
+      - user/disk register + deregister
+      - configure-dss (n == 3): success and failure paths
+      - dump-state: read-only snapshot for debugging and demo
     """
 
     def __init__(self, manager_port: int):
@@ -19,12 +28,10 @@ class Manager:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", self.manager_port))
 
-        # In-memory tables
         self.users: Dict[str, UserRec] = {}
         self.disks: Dict[str, DiskRec] = {}
         self.dsses: Dict[str, DSSRec]  = {}
 
-        # Track used ports on each IPv4 so two peers can't reuse the same m/c port.
         self.used_m_ports: set[Tuple[str, int]] = set()
         self.used_c_ports: set[Tuple[str, int]] = set()
 
@@ -56,7 +63,10 @@ class Manager:
             return fail("m_port or c_port already in use on this IPv4")
         self.users[name] = {"name": name, "ipv4": ipv4, "m_port": m_port, "c_port": c_port, "ts": now_iso()}
         self._reserve_ports(ipv4, m_port, c_port)
-        return ok(f"registered user '{name}'")
+        return ok(
+            f"registered user '{name}'",
+            {"counts": {"users": len(self.users), "disks": len(self.disks), "dsses": len(self.dsses)}}
+        )
 
     def handle_deregister_user(self, msg: Dict[str, object]):
         name = str(msg["name"])
@@ -65,7 +75,10 @@ class Manager:
             return fail(f"user '{name}' not found")
         self._release_ports(rec["ipv4"], rec["m_port"], rec["c_port"])
         del self.users[name]
-        return ok(f"deregistered user '{name}'")
+        return ok(
+            f"deregistered user '{name}'",
+            {"counts": {"users": len(self.users), "disks": len(self.disks), "dsses": len(self.dsses)}}
+        )
 
     # ---------- Disk handlers ----------
     def handle_register_disk(self, msg: Dict[str, object]):
@@ -77,12 +90,15 @@ class Manager:
             return fail("m_port or c_port already in use on this IPv4")
         self.disks[name] = {
             "name": name, "ipv4": ipv4, "m_port": m_port, "c_port": c_port,
-            "state": "Free",  # Free or InDSS
+            "state": "Free",
             "dss": None,
             "ts": now_iso()
         }
         self._reserve_ports(ipv4, m_port, c_port)
-        return ok(f"registered disk '{name}'")
+        return ok(
+            f"registered disk '{name}'",
+            {"counts": {"users": len(self.users), "disks": len(self.disks), "dsses": len(self.dsses)}}
+        )
 
     def handle_deregister_disk(self, msg: Dict[str, object]):
         name = str(msg["name"])
@@ -93,7 +109,10 @@ class Manager:
             return fail(f"disk '{name}' is InDSS; cannot deregister")
         self._release_ports(rec["ipv4"], rec["m_port"], rec["c_port"])
         del self.disks[name]
-        return ok(f"deregistered disk '{name}'")
+        return ok(
+            f"deregistered disk '{name}'",
+            {"counts": {"users": len(self.users), "disks": len(self.disks), "dsses": len(self.dsses)}}
+        )
 
     # ---------- DSS configuration ----------
 
@@ -105,36 +124,28 @@ class Manager:
         user = str(msg.get("name", ""))
         if user not in self.users:
             return False, fail("requesting user is not registered")
-
-        # n must be exactly 3 for the milestone
         try:
             n = int(msg.get("n", 0))
         except Exception:
             return False, fail("n must be an integer (milestone requires n=3)")
         if n != 3:
             return False, fail("n must be exactly 3 for the milestone")
-
-        # stripe unit: power-of-two within [128, 1MB]
         try:
             su = int(msg.get("stripe_unit", 4096))
         except Exception:
             return False, fail("stripe_unit must be an integer")
-        if su < 128 or su > 1024 * 1024 or not is_power_of_two(su):
-            return False, fail("stripe_unit must be power-of-two within [128, 1048576] bytes")
-
-        # unique DSS name
+        if su < STRIPE_MIN or su > STRIPE_MAX or not is_power_of_two(su):
+            return False, fail(f"stripe_unit must be power-of-two within [{STRIPE_MIN}, {STRIPE_MAX}] bytes")
         dss_name = str(msg.get("dss_name", "")).strip()
         if not dss_name:
             return False, fail("dss_name must be non-empty")
+        if len(dss_name) > 64:
+            return False, fail("dss_name must be <= 64 characters")
         if dss_name in self.dsses:
             return False, fail(f"dss '{dss_name}' already exists")
-
         return True, None
 
     def handle_configure_dss(self, msg: Dict[str, object]):
-        """
-        Success path: choose 3 'Free' disks, mark them 'InDSS', and record the DSS.
-        """
         ok_args, err = self._validate_configure_args(msg)
         if not ok_args:
             return err
@@ -148,12 +159,8 @@ class Manager:
 
         # If insufficient, return a clear FAILURE with context counts.
         if len(free_disks) < n:
-            return fail(
-                "not enough free disks",
-                {"required": n, "available": len(free_disks), "free": free_disks}
-            )
+            return fail("not enough free disks", {"required": n, "available": len(free_disks), "free": free_disks})
 
-        # Success path: claim the first n free disks and mark them InDSS.
         chosen = free_disks[:n]
         for dn in chosen:
             self.disks[dn]["state"] = "InDSS"
@@ -167,6 +174,17 @@ class Manager:
             "created_ts": now_iso()
         }
         return ok(f"configured dss '{dss_name}'", {"dss": self.dsses[dss_name]})
+
+    # ------------ Dump state ------------
+
+    def handle_dump_state(self, _msg: Dict[str, object]):
+        """
+        Returns a compact summary of current state for debugging and demo.
+        """
+        users = sorted(self.users.keys())
+        disks = {k: {"state": v["state"], "dss": v["dss"]} for k, v in self.disks.items()}
+        dsses = self.dsses
+        return ok("state", {"users": users, "disks": disks, "dsses": dsses})
 
     # ---------- Main loop ----------
     def serve_forever(self):
@@ -187,6 +205,7 @@ class Manager:
             elif cmd == "register-disk":    resp = self.handle_register_disk(msg)
             elif cmd == "deregister-disk":  resp = self.handle_deregister_disk(msg)
             elif cmd == "configure-dss":    resp = self.handle_configure_dss(msg)
+            elif cmd == "dump-state":       resp = self.handle_dump_state(msg)
             else:                           resp = fail(f"unknown cmd '{cmd}'")
 
             trace("MANAGER/SEND", f"{addr} <- {resp}")

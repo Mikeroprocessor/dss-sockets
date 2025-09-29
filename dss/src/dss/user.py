@@ -38,6 +38,7 @@ def main():
     print("  register-user")
     print("  deregister-user")
     print("  configure-dss <dss-name> <n> [stripe_unit_bytes]")
+    print("  state")
     print("  quit")
 
     for line in sys.stdin:
@@ -96,6 +97,15 @@ def main():
                 "dss_name": dss_name,
                 "n": n,
                 "stripe_unit": stripe
+            }
+            send_and_recv(m_sock, mgr_addr, payload)
+
+        elif cmd == "state":
+            payload = {
+                "cmd": "dump-state", "role": "user",
+                "name": args.name, "ipv4": ipv4,
+                "m_port": args.m_port, "c_port": args.c_port,
+                "ts": now_iso()
             }
             send_and_recv(m_sock, mgr_addr, payload)
 
