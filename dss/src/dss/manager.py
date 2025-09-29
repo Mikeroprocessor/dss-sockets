@@ -6,6 +6,8 @@ from dss.common.utils import jload, jdump, trace, now_iso
 from dss.common.protocol import ok, fail
 
 UserRec = Dict[str, object]
+DiskRec = Dict[str, object]
+DSSRec  = Dict[str, object]
 
 class Manager:
     def __init__(self, manager_port: int):
@@ -14,8 +16,8 @@ class Manager:
         self.sock.bind(("0.0.0.0", self.manager_port))
 
         self.users: Dict[str, UserRec] = {}
-        self.disks: Dict[str, dict] = {}
-        self.dsses: Dict[str, dict] = {}
+        self.disks: Dict[str, DiskRec] = {}
+        self.dsses: Dict[str, DSSRec]  = {}
 
         # Track used ports on each IPv4 to prevent duplicates
         self.used_m_ports: set[Tuple[str, int]] = set()
@@ -39,19 +41,13 @@ class Manager:
 
     # ---------- User handlers ----------
     def handle_register_user(self, msg: Dict[str, object]):
-        name = str(msg["name"])
-        ipv4 = str(msg["ipv4"])
-        m_port = int(msg["m_port"])
-        c_port = int(msg["c_port"])
-
+        name = str(msg["name"]); ipv4 = str(msg["ipv4"])
+        m_port = int(msg["m_port"]); c_port = int(msg["c_port"])
         if name in self.users:
             return fail(f"user '{name}' already registered")
         if not self._ports_unique(ipv4, m_port, c_port):
             return fail("m_port or c_port already in use on this IPv4")
-
-        self.users[name] = {
-            "name": name, "ipv4": ipv4, "m_port": m_port, "c_port": c_port, "ts": now_iso()
-        }
+        self.users[name] = {"name": name, "ipv4": ipv4, "m_port": m_port, "c_port": c_port, "ts": now_iso()}
         self._reserve_ports(ipv4, m_port, c_port)
         return ok(f"registered user '{name}'")
 
@@ -64,6 +60,32 @@ class Manager:
         del self.users[name]
         return ok(f"deregistered user '{name}'")
 
+    # ---------- Disk handlers ----------
+    def handle_register_disk(self, msg: Dict[str, object]):
+        name = str(msg["name"]); ipv4 = str(msg["ipv4"])
+        m_port = int(msg["m_port"]); c_port = int(msg["c_port"])
+        if name in self.disks:
+            return fail(f"disk '{name}' already registered")
+        if not self._ports_unique(ipv4, m_port, c_port):
+            return fail("m_port or c_port already in use on this IPv4")
+        self.disks[name] = {
+            "name": name, "ipv4": ipv4, "m_port": m_port, "c_port": c_port,
+            "state": "Free", "dss": None, "ts": now_iso()
+        }
+        self._reserve_ports(ipv4, m_port, c_port)
+        return ok(f"registered disk '{name}'")
+
+    def handle_deregister_disk(self, msg: Dict[str, object]):
+        name = str(msg["name"])
+        rec = self.disks.get(name)
+        if not rec:
+            return fail(f"disk '{name}' not found")
+        if rec["state"] != "Free":
+            return fail(f"disk '{name}' is InDSS; cannot deregister")
+        self._release_ports(rec["ipv4"], rec["m_port"], rec["c_port"])
+        del self.disks[name]
+        return ok(f"deregistered disk '{name}'")
+
     # ---------- Main loop ----------
     def serve_forever(self):
         while True:
@@ -74,17 +96,13 @@ class Manager:
                 trace("MANAGER/RECV", f"malformed from {addr}: {e}")
                 self._reply(addr, fail("malformed JSON"))
                 continue
-
             cmd = msg.get("cmd", "")
             trace("MANAGER/RECV", f"{addr} -> {cmd} {msg}")
-
-            if cmd == "register-user":
-                resp = self.handle_register_user(msg)
-            elif cmd == "deregister-user":
-                resp = self.handle_deregister_user(msg)
-            else:
-                resp = fail(f"unknown cmd '{cmd}'")
-
+            if   cmd == "register-user":    resp = self.handle_register_user(msg)
+            elif cmd == "deregister-user":  resp = self.handle_deregister_user(msg)
+            elif cmd == "register-disk":    resp = self.handle_register_disk(msg)
+            elif cmd == "deregister-disk":  resp = self.handle_deregister_disk(msg)
+            else:                           resp = fail(f"unknown cmd '{cmd}'")
             trace("MANAGER/SEND", f"{addr} <- {resp}")
             self._reply(addr, resp)
 
